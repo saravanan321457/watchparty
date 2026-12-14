@@ -1,108 +1,103 @@
-const WebSocket = require("ws");
-const http = require("http");
+const WebSocket = require('ws');
+const http = require('http');
 
 const PORT = process.env.PORT || 8091;
-
 const server = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/health') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: "ok" }));
-    } else {
-        res.writeHead(404);
-        res.end();
-    }
+  if (req.method === 'GET' && req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok' }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
 });
 
 const wss = new WebSocket.Server({ server });
-
 const rooms = new Map();
 
-console.log(`Signaling server configuring on 0.0.0.0:${PORT}`);
+function send(socket, message) {
+  if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+}
 
-wss.on("connection", (ws) => {
-    console.log("Client connected");
+function broadcast(room, message, exceptSocket) {
+  for (const viewer of room.viewers) {
+    if (viewer !== exceptSocket) send(viewer, message);
+  }
+  if (room.host !== exceptSocket) send(room.host, message);
+}
 
-    let currentRoom = null;
-    let role = null;
+function leaveRoom(socket, roomId, role) {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  if (role === 'host' && room.host === socket) {
+    broadcast(room, { type: 'host_left' }, socket);
+    rooms.delete(roomId);
+  } else if (role === 'viewer' && room.viewers.delete(socket)) {
+    send(room.host, { type: 'viewer_left', viewerCount: room.viewers.size });
+  }
+}
 
-    ws.on("message", (message) => {
-        let data;
-        try {
-            data = JSON.parse(message.toString());
-        } catch (error) {
-            console.log("Invalid JSON");
-            return;
-        }
+wss.on('connection', (ws) => {
+  let currentRoomId = null;
+  let role = null;
 
-        console.log("Received:", data.type);
+  ws.on('message', (rawMessage) => {
+    let data;
+    try {
+      data = JSON.parse(rawMessage.toString());
+    } catch (_) {
+      send(ws, { type: 'error', message: 'Invalid message format' });
+      return;
+    }
 
-        if (data.type === "create_room") {
-            const roomId = data.roomId;
-            if (rooms.has(roomId)) {
-                ws.send(JSON.stringify({ type: "error", message: "Room already exists" }));
-                return;
-            }
-            rooms.set(roomId, { host: ws, viewer: null });
-            currentRoom = roomId;
-            role = "host";
-            ws.send(JSON.stringify({ type: "room_created", roomId: roomId, role: "host" }));
-            console.log(`Room created: ${roomId}`);
-        }
+    if (data.type === 'create_room') {
+      const roomId = String(data.roomId || '').trim();
+      if (!roomId) return send(ws, { type: 'error', message: 'Room ID is required' });
+      if (rooms.has(roomId)) return send(ws, { type: 'error', message: 'Room already exists' });
 
-        else if (data.type === "join_room") {
-            const roomId = data.roomId;
-            const room = rooms.get(roomId);
-            if (!room) {
-                ws.send(JSON.stringify({ type: "error", message: "Room not found" }));
-                return;
-            }
-            if (room.viewer) {
-                console.log(`Replacing old viewer in room: ${roomId}`);
-                room.viewer.send(JSON.stringify({ type: "error", message: "Replaced by new viewer" }));
-                room.viewer.close();
-            }
-            room.viewer = ws;
-            currentRoom = roomId;
-            role = "viewer";
-            ws.send(JSON.stringify({ type: "room_joined", roomId: roomId }));
-            room.host.send(JSON.stringify({ type: "viewer_joined" }));
-            console.log(`Viewer joined room: ${roomId}`);
-        }
+      // Local files use direct WebRTC (host + one viewer). YouTube/web rooms
+      // use broadcast mode, which supports any number of viewers.
+      const mode = data.mode === 'direct' ? 'direct' : 'broadcast';
+      rooms.set(roomId, { host: ws, viewers: new Set(), mode });
+      currentRoomId = roomId;
+      role = 'host';
+      send(ws, { type: 'room_created', roomId, mode });
+      return;
+    }
 
-        else if (data.type === "offer" || data.type === "answer" || data.type === "ice_candidate") {
-            const room = rooms.get(currentRoom);
-            if (!room) return;
-            const target = role === "host" ? room.viewer : room.host;
-            if (target) target.send(JSON.stringify(data));
-        }
-    });
+    if (data.type === 'join_room') {
+      const roomId = String(data.roomId || '').trim();
+      const room = rooms.get(roomId);
+      if (!room) return send(ws, { type: 'error', message: 'Room not found' });
+      if (room.mode === 'direct' && room.viewers.size >= 1) {
+        return send(ws, { type: 'error', message: 'This private room already has a viewer' });
+      }
 
-    ws.on("close", () => {
-        console.log("Client disconnected");
-        if (currentRoom) {
-            const room = rooms.get(currentRoom);
-            if (!room) return;
-            
-            if (role === "host") {
-                console.log(`Host left room: ${currentRoom}`);
-                if (room.viewer) {
-                    room.viewer.send(JSON.stringify({ type: "host_left" }));
-                    room.viewer.close();
-                }
-                rooms.delete(currentRoom);
-            } else if (role === "viewer") {
-                console.log(`Viewer left room: ${currentRoom}`);
-                if (room.viewer === ws) {
-                    room.viewer = null;
-                    if (room.host) {
-                        room.host.send(JSON.stringify({ type: "viewer_left" }));
-                    }
-                }
-            }
-        }
-    });
+      room.viewers.add(ws);
+      currentRoomId = roomId;
+      role = 'viewer';
+      send(ws, { type: 'room_joined', roomId, mode: room.mode, viewerCount: room.viewers.size });
+      send(room.host, { type: 'viewer_joined', viewerCount: room.viewers.size });
+      return;
+    }
+
+    const room = currentRoomId ? rooms.get(currentRoomId) : null;
+    if (!room || !role) return send(ws, { type: 'error', message: 'Join a room first' });
+
+    if (room.mode === 'direct') {
+      const viewer = room.viewers.values().next().value;
+      send(role === 'host' ? viewer : room.host, data);
+    } else {
+      // Do not echo a sender's play/sync/chat event back to itself.
+      broadcast(room, data, ws);
+    }
+  });
+
+  ws.on('close', () => {
+    if (currentRoomId && role) leaveRoom(ws, currentRoomId, role);
+  });
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  console.log(`Server listening on http://0.0.0.0:${PORT}`);
 });
